@@ -1,5 +1,9 @@
 # spidercob-go
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/spidercob/spidercob-go.svg)](https://pkg.go.dev/github.com/spidercob/spidercob-go)
+[![Go Report Card](https://goreportcard.com/badge/github.com/spidercob/spidercob-go)](https://goreportcard.com/report/github.com/spidercob/spidercob-go)
+
+
 Go SDK for Spidercob — DLP file scanning and OSV.dev CVE scanning. Zero external dependencies, stdlib only. Ships as two installable CLI binaries.
 
 ## Install
@@ -177,3 +181,9 @@ client, _ := dlp.NewClient(dlp.ClientOptions{
 export SPIDERCOB_API_URL=https://dlp.your-company.internal
 spidercob-dlp report.pdf
 ```
+
+---
+
+## Keywords
+
+dlp secret-detection pii-detection credential-scanning cve-scanner osv vulnerability-scanner go-security supply-chain-security data-loss-prevention
