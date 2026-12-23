@@ -37,7 +37,7 @@ const (
 var (
 	dockerHTTPClient = &http.Client{Timeout: 60 * time.Second}
 
-	secretAssignmentRe = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|AUTH_KEY|AUTH_TOKEN)[A-Z0-9_]*)(\s*=\s*|\s+)("[^"]*"|'[^']*'|\S+)`)
+	secretAssignmentRe = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|AUTH_KEY|AUTH_TOKEN)[A-Z0-9_]*)(\s*=\s*|\s+)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"[^"]*$|'[^']*$|\S+)`)
 	urlCredsRe         = regexp.MustCompile(`(://)([^/\s:@]+:[^/\s@]+)(@)`)
 	knownTokenRe       = regexp.MustCompile(`(?:\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b|\bsk(?:_live|_test)?-[A-Za-z0-9_-]{12,}\b|\bsk_live_[A-Za-z0-9]{12,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b)`)
 	bearerRe           = regexp.MustCompile(`(?i)\b(Bearer\s+)([^\s'"]+)`)

@@ -94,9 +94,11 @@ func TestScanFile_BlocksSymlink(t *testing.T) {
 
 func TestDockerOutputRedactsSecrets(t *testing.T) {
 	const (
-		awsSecret   = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-		githubToken = "ghp_1234567890abcdefghijklmnopQRSTUV"
-		urlPass     = "superSecretPass99"
+		awsSecret     = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+		githubToken   = "ghp_1234567890abcdefghijklmnopQRSTUV"
+		urlPass       = "superSecretPass99"
+		escapedTail   = "tail_after_escaped_quote_999"
+		escapedSingle = "tail_after_escaped_single_888"
 	)
 
 	res := &scanResult{
@@ -121,6 +123,14 @@ func TestDockerOutputRedactsSecrets(t *testing.T) {
 				LineContent: "RUN curl -H 'Authorization: Bearer " + githubToken + "' https://admin:" + urlPass + "@internal.example.com/install.sh | sh",
 			},
 			{
+				RuleID:      "DF-MISC-004",
+				Severity:    "MEDIUM",
+				Title:       "Unpinned ENV usage",
+				Category:    "misconfiguration",
+				Line:        9,
+				LineContent: `ENV API_SECRET="head\"` + escapedTail + `" API_TOKEN='head\'` + escapedSingle + `'`,
+			},
+			{
 				RuleID:      "DF-BASE-003",
 				Severity:    "MEDIUM",
 				Title:       "Floating base image tag",
@@ -134,7 +144,7 @@ func TestDockerOutputRedactsSecrets(t *testing.T) {
 	var humanBuf bytes.Buffer
 	printHuman(&humanBuf, "Dockerfile", res)
 	humanOut := humanBuf.String()
-	for _, secret := range []string{awsSecret, githubToken, urlPass} {
+	for _, secret := range []string{awsSecret, githubToken, urlPass, escapedTail, escapedSingle} {
 		if strings.Contains(humanOut, secret) {
 			t.Fatalf("human stdout leaked secret %q:\n%s", secret, humanOut)
 		}
@@ -148,7 +158,7 @@ func TestDockerOutputRedactsSecrets(t *testing.T) {
 		t.Fatalf("writeJSON failed: %v", err)
 	}
 	jsonOut := jsonBuf.String()
-	for _, secret := range []string{awsSecret, githubToken, urlPass} {
+	for _, secret := range []string{awsSecret, githubToken, urlPass, escapedTail, escapedSingle} {
 		if strings.Contains(jsonOut, secret) {
 			t.Fatalf("JSON output leaked secret %q:\n%s", secret, jsonOut)
 		}
@@ -161,7 +171,7 @@ func TestDockerOutputRedactsSecrets(t *testing.T) {
 	if decoded.Findings[0].LineContent != redactedValue {
 		t.Fatalf("got %q, want %q", decoded.Findings[0].LineContent, redactedValue)
 	}
-	if decoded.Findings[2].LineContent != "FROM alpine:latest" {
-		t.Fatalf("benign line content altered in JSON: got %q", decoded.Findings[2].LineContent)
+	if decoded.Findings[3].LineContent != "FROM alpine:latest" {
+		t.Fatalf("benign line content altered in JSON: got %q", decoded.Findings[3].LineContent)
 	}
 }
