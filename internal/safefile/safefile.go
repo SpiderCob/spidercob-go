@@ -114,31 +114,33 @@ func OpenRegularInDir(rootDir, relPath string) (*os.File, error) {
 // OS-level temp-directory prefixes (e.g. /var -> /private/var on macOS) are
 // tolerated when checking absolute paths under os.TempDir().
 func checkPathComponents(path string) error {
+	vol := filepath.VolumeName(path)
+	rest := strings.TrimPrefix(path, vol)
+	if filepath.Separator != '/' {
+		rest = strings.ReplaceAll(rest, "/", string(filepath.Separator))
+	}
+	rooted := strings.HasPrefix(rest, string(filepath.Separator))
 	isAbs := filepath.IsAbs(path)
 	tempDir := filepath.Clean(os.TempDir())
 
-	var cur string
-	if isAbs {
-		vol := filepath.VolumeName(path)
-		cur = vol + string(filepath.Separator)
-		path = strings.TrimPrefix(path, vol)
+	cur := vol
+	if rooted {
+		cur += string(filepath.Separator)
 	}
 
-	for _, part := range splitRawPath(path) {
+	for _, part := range strings.Split(rest, string(filepath.Separator)) {
 		if part == "" || part == "." {
 			continue
 		}
-		if cur == "" {
-			cur = part
-		} else if strings.HasSuffix(cur, string(filepath.Separator)) {
-			cur = cur + part
+		if cur == "" || strings.HasSuffix(cur, string(filepath.Separator)) || cur == vol {
+			cur += part
 		} else {
-			cur = cur + string(filepath.Separator) + part
+			cur += string(filepath.Separator) + part
 		}
 		if part == ".." {
 			continue
 		}
-		if isAbs && isTempDirPrefix(cur, tempDir) {
+		if (isAbs || rooted) && isTempDirPrefix(cur, tempDir) {
 			continue
 		}
 		info, err := os.Lstat(cur)
