@@ -158,4 +158,50 @@ func TestOpenRegularInDir(t *testing.T) {
 	} else if !errors.Is(err, ErrSymlink) {
 		t.Fatalf("got error %v, want ErrSymlink", err)
 	}
+
+	// Symlinked ancestor of rootDir is blocked.
+	if f, err := OpenRegularInDir(filepath.Join(symlinkRoot, "sub"), "Dockerfile"); err == nil {
+		f.Close()
+		t.Fatal("expected symlinked ancestor of rootDir to be blocked")
+	} else if !errors.Is(err, ErrSymlink) {
+		t.Fatalf("got error %v, want ErrSymlink", err)
+	}
+}
+
+func TestOpenRegular_BlocksSymlinkBeforeDotDot(t *testing.T) {
+	outside := t.TempDir()
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "other.txt"), []byte("benign"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(work, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Absolute path with symlink followed by ".." must be rejected rather than
+	// lexically simplified to work/other.txt.
+	absTraversal := filepath.Join(work, "linkdir") + string(filepath.Separator) + ".." + string(filepath.Separator) + "other.txt"
+	if f, err := OpenRegular(absTraversal); err == nil {
+		f.Close()
+		t.Fatal("expected absolute path with symlink/.. to be rejected")
+	} else if !errors.Is(err, ErrSymlink) {
+		t.Fatalf("got error %v, want ErrSymlink", err)
+	}
+
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	relTraversal := "linkdir" + string(filepath.Separator) + ".." + string(filepath.Separator) + "other.txt"
+	if f, err := OpenRegular(relTraversal); err == nil {
+		f.Close()
+		t.Fatal("expected relative path with symlink/.. to be rejected")
+	} else if !errors.Is(err, ErrSymlink) {
+		t.Fatalf("got error %v, want ErrSymlink", err)
+	}
 }

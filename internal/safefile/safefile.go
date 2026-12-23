@@ -16,8 +16,15 @@ var (
 	ErrNotRegular = errors.New("not a regular file")
 )
 
-// CheckNotSymlink runs Lstat on path and returns ErrSymlink if path is a symlink.
+// CheckNotSymlink checks path and every traversed path component (before lexical
+// cleaning of ".." segments) and returns ErrSymlink if any component is a symlink.
 func CheckNotSymlink(path string) (os.FileInfo, error) {
+	if path == "" {
+		return nil, fmt.Errorf("empty file path")
+	}
+	if err := checkPathComponents(path); err != nil {
+		return nil, err
+	}
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -28,17 +35,15 @@ func CheckNotSymlink(path string) (os.FileInfo, error) {
 	return info, nil
 }
 
-// OpenRegular opens path for reading only if it is a regular file and not a symlink.
-// For relative paths, it also rejects any symlinked directory component.
+// OpenRegular opens path for reading only if it is a regular file and neither
+// the file nor any traversed directory component is a symlink.
 func OpenRegular(path string) (*os.File, error) {
 	if path == "" {
 		return nil, fmt.Errorf("empty file path")
 	}
 
-	if !filepath.IsAbs(path) {
-		if err := checkRelativeComponents(path); err != nil {
-			return nil, err
-		}
+	if err := checkPathComponents(path); err != nil {
+		return nil, err
 	}
 
 	absPath, err := filepath.Abs(path)
@@ -56,15 +61,18 @@ func OpenRegular(path string) (*os.File, error) {
 }
 
 // OpenRegularInDir opens relPath relative to rootDir, refusing to follow any
-// symlink (including rootDir itself or any intermediate directory component)
-// and ensuring the target stays confined within rootDir.
+// symlink (including rootDir, any ancestor of rootDir, or any intermediate
+// component of relPath) and ensuring the target stays confined within rootDir.
 func OpenRegularInDir(rootDir, relPath string) (*os.File, error) {
 	if _, err := CheckNotSymlink(rootDir); err != nil {
 		return nil, err
 	}
 
+	if filepath.IsAbs(relPath) {
+		return nil, fmt.Errorf("path escapes root directory: %s", relPath)
+	}
 	clean := filepath.Clean(relPath)
-	if filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
 		return nil, fmt.Errorf("path escapes root directory: %s", relPath)
 	}
 
@@ -74,9 +82,16 @@ func OpenRegularInDir(rootDir, relPath string) (*os.File, error) {
 	}
 	defer root.Close()
 
-	parts := strings.Split(clean, string(filepath.Separator))
+	// Check uncleaned relPath components inside root before lexical cleanup can
+	// collapse a symlinked directory followed by "..".
 	cur := ""
-	for _, part := range parts {
+	for _, part := range splitRawPath(relPath) {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			return nil, fmt.Errorf("path escapes root directory: %s", relPath)
+		}
 		if cur == "" {
 			cur = part
 		} else {
@@ -94,17 +109,36 @@ func OpenRegularInDir(rootDir, relPath string) (*os.File, error) {
 	return openRegularFromRoot(root, clean, relPath)
 }
 
-func checkRelativeComponents(path string) error {
-	clean := filepath.Clean(path)
-	parts := strings.Split(clean, string(filepath.Separator))
-	cur := ""
-	for _, part := range parts {
+// checkPathComponents walks every component of path in lexical order before
+// filepath.Clean collapses "link/.." pairs, rejecting any symlink component.
+// OS-level temp-directory prefixes (e.g. /var -> /private/var on macOS) are
+// tolerated when checking absolute paths under os.TempDir().
+func checkPathComponents(path string) error {
+	isAbs := filepath.IsAbs(path)
+	tempDir := filepath.Clean(os.TempDir())
+
+	var cur string
+	if isAbs {
+		vol := filepath.VolumeName(path)
+		cur = vol + string(filepath.Separator)
+		path = strings.TrimPrefix(path, vol)
+	}
+
+	for _, part := range splitRawPath(path) {
+		if part == "" || part == "." {
+			continue
+		}
 		if cur == "" {
 			cur = part
+		} else if strings.HasSuffix(cur, string(filepath.Separator)) {
+			cur = cur + part
 		} else {
-			cur = filepath.Join(cur, part)
+			cur = cur + string(filepath.Separator) + part
 		}
-		if part == "." || part == ".." {
+		if part == ".." {
+			continue
+		}
+		if isAbs && isTempDirPrefix(cur, tempDir) {
 			continue
 		}
 		info, err := os.Lstat(cur)
@@ -116,6 +150,21 @@ func checkRelativeComponents(path string) error {
 		}
 	}
 	return nil
+}
+
+func splitRawPath(p string) []string {
+	if filepath.Separator != '/' {
+		p = strings.ReplaceAll(p, "/", string(filepath.Separator))
+	}
+	return strings.Split(p, string(filepath.Separator))
+}
+
+func isTempDirPrefix(cur, tempDir string) bool {
+	cleaned := filepath.Clean(cur)
+	if cleaned == tempDir {
+		return true
+	}
+	return strings.HasPrefix(tempDir, cleaned+string(filepath.Separator))
 }
 
 func openRegularFromRoot(root *os.Root, name, displayPath string) (*os.File, error) {
