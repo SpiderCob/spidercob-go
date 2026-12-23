@@ -1,3 +1,3 @@
 module github.com/spidercob/spidercob-go
 
-go 1.21
+go 1.27.5

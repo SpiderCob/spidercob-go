@@ -16,7 +16,9 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spidercob/spidercob-go/dlp"
@@ -53,21 +55,27 @@ func main() {
 	scanOpts := dlp.ScanFileOptions{Track: *track}
 	threshold := sevScore(strings.ToUpper(*failOn))
 	shouldFail := false
+	hasError := false
 
 	for _, file := range files {
 		result, err := client.ScanFile(file, scanOpts)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[spidercob-dlp] %s: %v\n", file, err)
+			hasError = true
 			continue
 		}
 
+		redacted := result.Redact()
 		if *jsonOut {
-			json.NewEncoder(os.Stdout).Encode(result)
-		} else if !*quiet || result.HasFindings {
-			printHuman(result)
+			if err := writeJSON(os.Stdout, redacted); err != nil {
+				fmt.Fprintf(os.Stderr, "[spidercob-dlp] encode json: %v\n", err)
+				hasError = true
+			}
+		} else if !*quiet || redacted.HasFindings {
+			printHuman(os.Stdout, redacted)
 		}
 
-		for _, f := range result.Findings {
+		for _, f := range redacted.Findings {
 			if sevScore(f.Severity) >= threshold {
 				shouldFail = true
 				break
@@ -78,42 +86,47 @@ func main() {
 	if shouldFail {
 		os.Exit(1)
 	}
+	if hasError {
+		os.Exit(2)
+	}
 }
 
-func printHuman(r *dlp.ScanResult) {
+func writeJSON(w io.Writer, r *dlp.ScanResult) error {
+	return json.NewEncoder(w).Encode(r.Redact())
+}
+
+func printHuman(w io.Writer, r *dlp.ScanResult) {
+	r = r.Redact()
 	line := strings.Repeat("─", 60)
-	name := r.File
-	if idx := strings.LastIndex(name, "/"); idx >= 0 {
-		name = name[idx+1:]
-	}
-	fmt.Println()
-	fmt.Println(line)
-	fmt.Printf("  spidercob-dlp  |  %s\n", name)
-	fmt.Println(line)
-	fmt.Printf("  Verdict     : %s\n", r.Verdict)
-	fmt.Printf("  Risk Level  : %s\n", r.RiskLevel)
-	fmt.Printf("  Threat Score: %d/100\n", r.ThreatScore)
-	fmt.Printf("  Findings    : %d\n", len(r.Findings))
-	fmt.Println(line)
+	name := filepath.Base(r.File)
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, line)
+	fmt.Fprintf(w, "  spidercob-dlp  |  %s\n", name)
+	fmt.Fprintln(w, line)
+	fmt.Fprintf(w, "  Verdict     : %s\n", r.Verdict)
+	fmt.Fprintf(w, "  Risk Level  : %s\n", r.RiskLevel)
+	fmt.Fprintf(w, "  Threat Score: %d/100\n", r.ThreatScore)
+	fmt.Fprintf(w, "  Findings    : %d\n", len(r.Findings))
+	fmt.Fprintln(w, line)
 
 	if len(r.Findings) == 0 {
-		fmt.Println("  No sensitive data found.")
-		fmt.Println()
+		fmt.Fprintln(w, "  No sensitive data found.")
+		fmt.Fprintln(w)
 		return
 	}
 
-	fmt.Println()
+	fmt.Fprintln(w)
 	for _, f := range r.Findings {
 		desc := f.Description
 		if len(desc) > 60 {
 			desc = desc[:57] + "..."
 		}
-		fmt.Printf("  %-8s  %-20s  %s\n", f.Severity, f.Type, desc)
+		fmt.Fprintf(w, "  %-8s  %-20s  %s\n", f.Severity, f.Type, desc)
 		if f.Value != "" {
-			fmt.Printf("            Value: %s\n", f.Value)
+			fmt.Fprintf(w, "            Value: %s\n", f.Value)
 		}
 	}
-	fmt.Println()
+	fmt.Fprintln(w)
 }
 
 func sevScore(s string) int {

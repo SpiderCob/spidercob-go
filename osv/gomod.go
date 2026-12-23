@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/spidercob/spidercob-go/internal/safefile"
 )
 
 // Package represents a single dependency with its resolved version.
@@ -18,7 +20,7 @@ type Package struct {
 // ParseGoMod parses a go.mod file and returns all required dependencies.
 // It reads the require blocks (both single-line and block form).
 func ParseGoMod(path string) ([]Package, error) {
-	f, err := os.Open(path)
+	f, err := safefile.OpenRegular(path)
 	if err != nil {
 		return nil, fmt.Errorf("open go.mod: %w", err)
 	}
@@ -73,17 +75,14 @@ func ParseGoMod(path string) ([]Package, error) {
 // ResolveGoSum overlays exact versions from go.sum where available.
 // go.sum entries look like: github.com/foo/bar v1.2.3 h1:...
 func ResolveGoSum(goModPackages []Package, goSumPath string) []Package {
-	if _, err := os.Stat(goSumPath); err != nil {
-		return goModPackages // no go.sum, use go.mod versions
+	f, err := safefile.OpenRegular(goSumPath)
+	if err != nil {
+		return goModPackages // no go.sum or symlink/unreadable, use go.mod versions
 	}
+	defer f.Close()
 
 	// Build a set of versions from go.sum for cross-reference
 	sumVersions := make(map[string]string)
-	f, err := os.Open(goSumPath)
-	if err != nil {
-		return goModPackages
-	}
-	defer f.Close()
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
@@ -113,10 +112,15 @@ func AutoDetect(dir string) (goModPath, goSumPath string, err error) {
 	d := dir
 	for {
 		candidate := filepath.Join(d, "go.mod")
-		if _, e := os.Stat(candidate); e == nil {
-			goModPath = candidate
-			goSumPath = filepath.Join(d, "go.sum")
-			return
+		if info, e := os.Lstat(candidate); e == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", "", fmt.Errorf("%w: %s", safefile.ErrSymlink, candidate)
+			}
+			if info.Mode().IsRegular() {
+				goModPath = candidate
+				goSumPath = filepath.Join(d, "go.sum")
+				return
+			}
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
