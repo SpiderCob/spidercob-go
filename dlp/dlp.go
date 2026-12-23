@@ -15,18 +15,22 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/spidercob/spidercob-go/internal/safefile"
 )
 
 const (
 	defaultAPIURL = "https://spidercob.com"
 	userAgent     = "spidercob-go/1.0.0"
+	// RedactedValue is the placeholder used in place of raw detected secret values.
+	RedactedValue = "[REDACTED]"
 )
 
 // Client is the Spidercob DLP API client.
 type Client struct {
-	apiURL  string
-	token   string
-	http    *http.Client
+	apiURL string
+	token  string
+	http   *http.Client
 }
 
 // ClientOptions configures a new Client.
@@ -116,40 +120,91 @@ type ScanResult struct {
 	CreatedAt    string    `json:"created_at"`
 }
 
+// RedactValue replaces any non-empty sensitive value with RedactedValue.
+func RedactValue(v string) string {
+	if v == "" {
+		return ""
+	}
+	return RedactedValue
+}
+
+// Redact returns a copy of r with every finding's Value redacted.
+func (r *ScanResult) Redact() *ScanResult {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	if len(r.Findings) > 0 {
+		cp.Findings = make([]Finding, len(r.Findings))
+		for i, f := range r.Findings {
+			f.Value = RedactValue(f.Value)
+			cp.Findings[i] = f
+		}
+	}
+	return &cp
+}
+
 // ScanFileOptions configures a file scan.
 type ScanFileOptions struct {
 	// Track: "guardian" (DLP, default) or "sentinel" (malware).
 	Track string
 }
 
-// ScanFile scans a file for PII, secrets, or malware.
+// ScanFile scans a regular file for PII, secrets, or malware.
+// Symlinks are refused to prevent symlink traversal and unintended file disclosure.
 func (c *Client) ScanFile(filePath string, opts ScanFileOptions) (*ScanResult, error) {
-	if opts.Track == "" {
-		opts.Track = "guardian"
-	}
-
-	absPath, err := filepath.Abs(filePath)
-	if err != nil {
-		return nil, err
-	}
-	f, err := os.Open(absPath)
+	f, err := safefile.OpenRegular(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("open file: %w", err)
 	}
 	defer f.Close()
 
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	fw, err := mw.CreateFormFile("file", filepath.Base(absPath))
+	absPath, err := filepath.Abs(filePath)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := io.Copy(fw, f); err != nil {
+
+	result, err := c.scanReader(f, filepath.Base(absPath), opts)
+	if err != nil {
 		return nil, err
 	}
-	mw.Close()
+	result.File = absPath
+	return result, nil
+}
 
-	endpoint := fmt.Sprintf("%s/api/scans/upload_file?track=%s", c.apiURL, opts.Track)
+// ScanText scans a string for PII or secrets without writing it to disk.
+func (c *Client) ScanText(text, fileName string, opts ScanFileOptions) (*ScanResult, error) {
+	name := filepath.Base(fileName)
+	if name == "" || name == "." || name == string(filepath.Separator) {
+		name = "input.txt"
+	}
+	result, err := c.scanReader(strings.NewReader(text), name, opts)
+	if err != nil {
+		return nil, err
+	}
+	result.File = name
+	return result, nil
+}
+
+func (c *Client) scanReader(r io.Reader, fileName string, opts ScanFileOptions) (*ScanResult, error) {
+	if opts.Track == "" {
+		opts.Track = "guardian"
+	}
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", fileName)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := io.Copy(fw, r); err != nil {
+		return nil, err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+
+	endpoint := fmt.Sprintf("%s/api/scans/upload_file?track=%s", c.apiURL, url.QueryEscape(opts.Track))
 	req, err := http.NewRequest(http.MethodPost, endpoint, &buf)
 	if err != nil {
 		return nil, err
@@ -164,7 +219,10 @@ func (c *Client) ScanFile(filePath string, opts ScanFileOptions) (*ScanResult, e
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("API error (HTTP %d): %s", resp.StatusCode, string(body))
 	}
@@ -174,26 +232,7 @@ func (c *Client) ScanFile(filePath string, opts ScanFileOptions) (*ScanResult, e
 		return nil, fmt.Errorf("parse response: %w", err)
 	}
 
-	result := normalise(raw)
-	result.File = absPath
-	return result, nil
-}
-
-// ScanText scans a string for PII or secrets.
-func (c *Client) ScanText(text, fileName string, opts ScanFileOptions) (*ScanResult, error) {
-	tmp, err := os.CreateTemp("", "spidercob_*."+safeExt(fileName))
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(tmp.Name())
-
-	if _, err := tmp.WriteString(text); err != nil {
-		tmp.Close()
-		return nil, err
-	}
-	tmp.Close()
-
-	return c.ScanFile(tmp.Name(), opts)
+	return normalise(raw), nil
 }
 
 // ---- helpers --------------------------------------------------------------
@@ -266,7 +305,7 @@ func normalise(raw map[string]interface{}) *ScanResult {
 					f.Description = v
 				}
 				if v, ok := m["value"].(string); ok {
-					f.Value = v
+					f.Value = RedactValue(v)
 				}
 				r.Findings = append(r.Findings, f)
 			}
@@ -274,12 +313,4 @@ func normalise(raw map[string]interface{}) *ScanResult {
 	}
 	r.HasFindings = len(r.Findings) > 0
 	return r
-}
-
-func safeExt(filename string) string {
-	ext := filepath.Ext(filename)
-	if ext == "" {
-		return "txt"
-	}
-	return strings.TrimPrefix(ext, ".")
 }
