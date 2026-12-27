@@ -33,13 +33,16 @@ spidercob-osv
 # Scan specific directory
 spidercob-osv -dir=./myservice
 
-# Only fail on CRITICAL
+# Fail on CRITICAL or unknown severity
 spidercob-osv -fail-on=CRITICAL
 
 # JSON output
 spidercob-osv -json
 spidercob-osv -json | jq '.Vulnerabilities[] | select(.Severity=="CRITICAL")'
 ```
+
+Vulnerabilities with unknown severity fail every threshold. If any matched
+advisory cannot be fetched, the scan exits with code 2.
 
 ### Programmatic
 

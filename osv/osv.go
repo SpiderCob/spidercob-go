@@ -5,19 +5,23 @@ package osv
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
-	osvBatchURL = "https://api.osv.dev/v1/querybatch"
-	chunkSize   = 1000
-	userAgent   = "spidercob-go/1.0.0"
+	osvBaseURL    = "https://api.osv.dev/v1"
+	chunkSize     = 1000
+	detailWorkers = 8
+	userAgent     = "spidercob-go/1.0.0"
 )
 
 // ---- OSV API types --------------------------------------------------------
@@ -41,7 +45,9 @@ type osvBatchResponse struct {
 }
 
 type osvResult struct {
-	Vulns []osvVuln `json:"vulns"`
+	Vulns []struct {
+		ID string `json:"id"`
+	} `json:"vulns"`
 }
 
 type osvVuln struct {
@@ -59,7 +65,9 @@ type osvSev struct {
 }
 
 type osvAff struct {
-	Ranges []osvRange `json:"ranges"`
+	Package  osvPackage `json:"package"`
+	Ranges   []osvRange `json:"ranges"`
+	Severity []osvSev   `json:"severity"`
 }
 
 type osvRange struct {
@@ -117,7 +125,13 @@ type ScanOptions struct {
 }
 
 // Scan scans a Go module for vulnerabilities using OSV.dev.
+// It returns an error if any matched advisory cannot be retrieved. Advisories
+// that lack a recognized severity are returned as SevUnknown, not SevLow.
 func Scan(opts ScanOptions) (*ScanResult, error) {
+	return scan(opts, osvBaseURL)
+}
+
+func scan(opts ScanOptions, baseURL string) (*ScanResult, error) {
 	if opts.Dir == "" {
 		opts.Dir = "."
 	}
@@ -168,19 +182,26 @@ func Scan(opts ScanOptions) (*ScanResult, error) {
 			}
 		}
 
-		results, err := batchQuery(client, queries)
+		results, err := batchQuery(client, baseURL, queries)
 		if err != nil {
 			return nil, fmt.Errorf("OSV API: %w", err)
 		}
 		allResults = append(allResults, results...)
 	}
 
+	details, err := fetchDetails(client, baseURL, allResults)
+	if err != nil {
+		return nil, fmt.Errorf("OSV API: %w", err)
+	}
+
 	var vulns []Vulnerability
 	for idx, result := range allResults {
 		pkg := packages[idx]
-		for _, v := range result.Vulns {
-			sev := extractSeverity(v)
-			fixed := extractFixed(v)
+		pkgKey := osvPackage{Name: pkg.Name, Ecosystem: opts.Ecosystem}
+		for _, match := range result.Vulns {
+			v := details[match.ID]
+			sev := extractSeverity(v, pkgKey)
+			fixed := extractFixed(v, pkgKey)
 			vulns = append(vulns, Vulnerability{
 				Package:       pkg.Name,
 				Version:       pkg.Version,
@@ -210,13 +231,13 @@ func Scan(opts ScanOptions) (*ScanResult, error) {
 
 // ---- helpers --------------------------------------------------------------
 
-func batchQuery(client *http.Client, queries []osvQuery) ([]osvResult, error) {
+func batchQuery(client *http.Client, baseURL string, queries []osvQuery) ([]osvResult, error) {
 	body, err := json.Marshal(osvBatchRequest{Queries: queries})
 	if err != nil {
 		return nil, err
 	}
 
-	req, err := http.NewRequest(http.MethodPost, osvBatchURL, bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/querybatch", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -238,38 +259,128 @@ func batchQuery(client *http.Client, queries []osvQuery) ([]osvResult, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
+	if len(out.Results) != len(queries) {
+		return nil, fmt.Errorf("querybatch returned %d results for %d queries", len(out.Results), len(queries))
+	}
 	return out.Results, nil
 }
 
-func extractSeverity(v osvVuln) string {
-	for _, s := range v.Severity {
-		if s.Type == "CVSS_V3" && s.Score != "" {
-			var score float64
-			fmt.Sscanf(s.Score, "%f", &score)
-			switch {
-			case score >= 9.0:
-				return SevCritical
-			case score >= 7.0:
-				return SevHigh
-			case score >= 4.0:
-				return SevMedium
-			default:
-				return SevLow
+func fetchDetails(client *http.Client, baseURL string, results []osvResult) (map[string]osvVuln, error) {
+	seen := make(map[string]bool)
+	var ids []string
+	for _, result := range results {
+		for _, match := range result.Vulns {
+			if match.ID == "" {
+				return nil, fmt.Errorf("querybatch returned an advisory without an ID")
+			}
+			if !seen[match.ID] {
+				seen[match.ID] = true
+				ids = append(ids, match.ID)
 			}
 		}
 	}
-	if v.DbSpec != nil {
-		if sev, ok := v.DbSpec["severity"].(string); ok {
-			return strings.ToUpper(sev)
-		}
+
+	details := make(map[string]osvVuln, len(ids))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	jobs := make(chan string, len(ids))
+	for _, id := range ids {
+		jobs <- id
 	}
-	return SevUnknown
+	close(jobs)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	for i := 0; i < detailWorkers && i < len(ids); i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for id := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				v, err := fetchDetail(ctx, client, baseURL, id)
+				mu.Lock()
+				if err == nil {
+					details[id] = v
+				} else if firstErr == nil {
+					firstErr = fmt.Errorf("fetch advisory %s: %w", id, err)
+					cancel()
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return details, nil
 }
 
-func extractFixed(v osvVuln) []string {
+func fetchDetail(ctx context.Context, client *http.Client, baseURL, id string) (osvVuln, error) {
+	var v osvVuln
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/vulns/"+url.PathEscape(id), nil)
+	if err != nil {
+		return v, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := client.Do(req)
+	if err != nil {
+		return v, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return v, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	decoder := json.NewDecoder(resp.Body)
+	if err := decoder.Decode(&v); err != nil {
+		return v, err
+	}
+	if decoder.Decode(new(json.RawMessage)) != io.EOF {
+		return v, fmt.Errorf("unexpected data after advisory JSON")
+	}
+	if v.ID != id {
+		return v, fmt.Errorf("unexpected advisory ID %q", v.ID)
+	}
+	return v, nil
+}
+
+func extractSeverity(v osvVuln, pkg osvPackage) string {
+	severity := SevUnknown
+	if label, ok := v.DbSpec["severity"].(string); ok {
+		label = strings.ToUpper(strings.TrimSpace(label))
+		if label == "MODERATE" {
+			label = SevMedium
+		}
+		if sevScore(label) > 0 {
+			severity = label
+		}
+	}
+	consider := func(entries []osvSev) {
+		for _, entry := range entries {
+			if candidate := scoreSeverity(entry); sevScore(candidate) > sevScore(severity) {
+				severity = candidate
+			}
+		}
+	}
+	consider(v.Severity)
+	for _, aff := range v.Affected {
+		if aff.Package == pkg {
+			consider(aff.Severity)
+		}
+	}
+	return severity
+}
+
+func extractFixed(v osvVuln, pkg osvPackage) []string {
 	seen := make(map[string]bool)
 	var fixed []string
 	for _, aff := range v.Affected {
+		if aff.Package != pkg {
+			continue
+		}
 		for _, r := range aff.Ranges {
 			for _, e := range r.Events {
 				if e.Fixed != "" && !seen[e.Fixed] {
