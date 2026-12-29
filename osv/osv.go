@@ -1,5 +1,5 @@
 // Package osv provides a client for the OSV.dev vulnerability database.
-// It scans Go module dependencies (go.mod / go.sum) for known CVEs with
+// It scans versioned dependencies declared in go.mod for known CVEs with
 // zero external dependencies — stdlib only.
 package osv
 
@@ -114,7 +114,8 @@ type ScanResult struct {
 type ScanOptions struct {
 	// GoModPath overrides auto-detection.
 	GoModPath string
-	// GoSumPath overrides auto-detection (optional, improves version accuracy).
+	// GoSumPath is retained for compatibility and is ignored.
+	// Deprecated: checksums do not determine the selected version.
 	GoSumPath string
 	// Dir is the working directory for auto-detection (default: ".").
 	Dir string
@@ -143,21 +144,19 @@ func scan(opts ScanOptions, baseURL string) (*ScanResult, error) {
 	}
 
 	goModPath := opts.GoModPath
-	goSumPath := opts.GoSumPath
 	if goModPath == "" {
 		var err error
-		goModPath, goSumPath, err = AutoDetect(opts.Dir)
+		goModPath, _, err = AutoDetect(opts.Dir)
 		if err != nil {
 			return nil, err
 		}
+	} else if err := validateDir(opts.Dir); err != nil {
+		return nil, err
 	}
 
 	packages, err := ParseGoMod(goModPath)
 	if err != nil {
 		return nil, fmt.Errorf("parse go.mod: %w", err)
-	}
-	if goSumPath != "" {
-		packages = ResolveGoSum(packages, goSumPath)
 	}
 
 	if len(packages) == 0 {

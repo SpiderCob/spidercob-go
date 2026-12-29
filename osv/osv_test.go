@@ -147,3 +147,81 @@ func TestScanMissingBatchResults(t *testing.T) {
 		t.Errorf("result = %+v, err = %v; want query batch error", result, err)
 	}
 }
+
+func TestScanUsesGoModRegardlessOfChecksumOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		first  string
+		second string
+	}{
+		{name: "historical first", first: "v0.3.0", second: "v0.3.7"},
+		{name: "selected first", first: "v0.3.7", second: "v0.3.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mod := filepath.Join(dir, "go.mod")
+			sum := filepath.Join(dir, "go.sum")
+			if err := os.WriteFile(mod, []byte("module x\n\ngo 1.21\nrequire example.com/dep v0.3.7\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			checksums := "example.com/dep " + tc.first + " h1:old\nexample.com/dep " + tc.second + " h1:new\n"
+			if err := os.WriteFile(sum, []byte(checksums), 0600); err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request osvBatchRequest
+				want := []osvQuery{{Package: osvPackage{Name: "example.com/dep", Ecosystem: "Go"}, Version: "v0.3.7"}}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !reflect.DeepEqual(request.Queries, want) {
+					t.Errorf("queries = %+v, err = %v; want %+v", request.Queries, err, want)
+				}
+				w.Write([]byte(`{"results":[{}]}`))
+			}))
+			defer server.Close()
+			for _, opts := range []ScanOptions{
+				{Dir: dir},
+				{Dir: dir, GoModPath: mod},
+				{Dir: dir, GoModPath: mod, GoSumPath: sum},
+			} {
+				result, err := scan(opts, server.URL)
+				if err != nil || result.PackagesScanned != 1 {
+					t.Errorf("scan(%+v) = %+v, %v; want one scanned package", opts, result, err)
+				}
+			}
+		})
+	}
+}
+
+func TestScanQueriesVersionedReplacement(t *testing.T) {
+	result, err := scanFixture(t, func(w http.ResponseWriter, r *http.Request) {
+		var request osvBatchRequest
+		want := []osvQuery{{Package: osvPackage{Name: "example.com/fork", Ecosystem: "Go"}, Version: "v0.4.5"}}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || !reflect.DeepEqual(request.Queries, want) {
+			t.Errorf("queries = %+v, err = %v; want %+v", request.Queries, err, want)
+		}
+		w.Write([]byte(`{"results":[{}]}`))
+	}, "require example.com/dep v0.3.7\nreplace (\nexample.com/dep => example.com/other v0.1.0\nexample.com/dep v0.3.7 => example.com/fork v0.4.5\n)\n")
+	if err != nil || result.PackagesScanned != 1 {
+		t.Errorf("scan = %+v, %v; want one scanned package", result, err)
+	}
+}
+
+func TestScanReportsIncompleteCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name, directives string
+	}{
+		{name: "missing version", directives: "require example.com/dep\n"},
+		{name: "unresolved revision", directives: "require example.com/dep main\n"},
+		{name: "local replacement", directives: "require example.com/dep v0.3.7\nreplace example.com/dep => \"../local copy\"\n"},
+		{name: "excluded version", directives: "require example.com/dep v0.3.7\nexclude example.com/dep v0.3.7\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := scanFixture(t, func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("unexpected OSV request: %s %s", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+			}, tc.directives)
+			if result != nil || err == nil || !strings.Contains(err.Error(), "incomplete coverage") || !strings.Contains(err.Error(), "example.com/dep") {
+				t.Errorf("scan = %+v, %v; want incomplete coverage error naming dependency", result, err)
+			}
+		})
+	}
+}
