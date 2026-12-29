@@ -20,9 +20,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/spidercob/spidercob-go/dlp"
+)
+
+var (
+	apiErrorStatusRe = regexp.MustCompile(`^(API error \(HTTP \d+\)):.*$`)
+	urlCredsRe       = regexp.MustCompile(`(://)([^/\s:@]+:[^/\s@]+)(@)`)
 )
 
 type fileErrorJSON struct {
@@ -81,9 +87,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	for _, file := range files {
 		result, err := client.ScanFile(file, scanOpts)
 		if err != nil {
-			fmt.Fprintf(stderr, "[spidercob-dlp] %s: %v\n", file, err)
+			msg := sanitizeError(err)
+			fmt.Fprintf(stderr, "[spidercob-dlp] %s: %s\n", file, msg)
 			if *jsonOut {
-				if encErr := writeErrorJSON(stdout, file, err); encErr != nil {
+				if encErr := writeErrorJSON(stdout, file, msg); encErr != nil {
 					fmt.Fprintf(stderr, "[spidercob-dlp] encode json: %v\n", encErr)
 				}
 			}
@@ -122,13 +129,24 @@ func writeJSON(w io.Writer, r *dlp.ScanResult) error {
 	return json.NewEncoder(w).Encode(r.Redact())
 }
 
-func writeErrorJSON(w io.Writer, file string, scanErr error) error {
+func writeErrorJSON(w io.Writer, file, errMsg string) error {
 	return json.NewEncoder(w).Encode(fileErrorJSON{
 		File:       file,
-		Error:      scanErr.Error(),
+		Error:      errMsg,
 		Coverage:   "incomplete",
 		Incomplete: true,
 	})
+}
+
+func sanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	if m := apiErrorStatusRe.FindStringSubmatch(strings.SplitN(s, "\n", 2)[0]); len(m) == 2 {
+		return m[1]
+	}
+	return urlCredsRe.ReplaceAllString(s, "${1}"+dlp.RedactedValue+"${3}")
 }
 
 func printHuman(w io.Writer, r *dlp.ScanResult) {

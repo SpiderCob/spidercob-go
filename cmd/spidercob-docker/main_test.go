@@ -236,7 +236,7 @@ func TestDockerRun_FailClosedOnErrorsAndMixedBatches(t *testing.T) {
 			})
 		case "Dockerfile.err":
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"detail":"service unavailable"}`))
+			_, _ = w.Write([]byte(`{"detail":"service unavailable: ghp_1234567890abcdefghijklmnopQRSTUV"}`))
 		default:
 			w.WriteHeader(http.StatusInternalServerError)
 		}
@@ -289,6 +289,9 @@ func TestDockerRun_FailClosedOnErrorsAndMixedBatches(t *testing.T) {
 		}
 		if errStr, _ := records[0]["error"].(string); !strings.Contains(errStr, "503") {
 			t.Fatalf("expected HTTP 503 in error field, got %q", errStr)
+		}
+		if strings.Contains(stdout.String(), "ghp_1234567890") || strings.Contains(stderr.String(), "ghp_1234567890") {
+			t.Fatalf("raw API error body leaked secret: stdout=%s stderr=%s", stdout.String(), stderr.String())
 		}
 	})
 

@@ -42,6 +42,7 @@ var (
 	urlCredsRe         = regexp.MustCompile(`(://)([^/\s:@]+:[^/\s@]+)(@)`)
 	knownTokenRe       = regexp.MustCompile(`(?:\bAKIA[0-9A-Z]{16}\b|\bgh[pousr]_[A-Za-z0-9_]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{16,}\b|\bsk(?:_live|_test)?-[A-Za-z0-9_-]{12,}\b|\bsk_live_[A-Za-z0-9]{12,}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b)`)
 	bearerRe           = regexp.MustCompile(`(?i)\b(Bearer\s+)([^\s'"]+)`)
+	apiStatusErrRe     = regexp.MustCompile(`^(API returned \d+):.*$`)
 )
 
 type finding struct {
@@ -137,9 +138,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 			result, err = scanFile(f, *apiURL, *token)
 		}
 		if err != nil {
-			fmt.Fprintf(stderr, "[spidercob-docker] %s: %v\n", f, err)
+			msg := sanitizeError(err)
+			fmt.Fprintf(stderr, "[spidercob-docker] %s: %s\n", f, msg)
 			if *jsonOut {
-				if encErr := writeErrorJSON(stdout, f, err); encErr != nil {
+				if encErr := writeErrorJSON(stdout, f, msg); encErr != nil {
 					fmt.Fprintf(stderr, "[spidercob-docker] encode json: %v\n", encErr)
 				}
 			}
@@ -282,13 +284,24 @@ func writeJSON(w io.Writer, r *scanResult) error {
 	return json.NewEncoder(w).Encode(redactScanResult(r))
 }
 
-func writeErrorJSON(w io.Writer, file string, scanErr error) error {
+func writeErrorJSON(w io.Writer, file, errMsg string) error {
 	return json.NewEncoder(w).Encode(fileErrorJSON{
 		File:       file,
-		Error:      scanErr.Error(),
+		Error:      errMsg,
 		Coverage:   "incomplete",
 		Incomplete: true,
 	})
+}
+
+func sanitizeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := err.Error()
+	if m := apiStatusErrRe.FindStringSubmatch(strings.SplitN(s, "\n", 2)[0]); len(m) == 2 {
+		return m[1]
+	}
+	return urlCredsRe.ReplaceAllString(s, "${1}"+redactedValue+"${3}")
 }
 
 func printHuman(w io.Writer, path string, r *scanResult) {
