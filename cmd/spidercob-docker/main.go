@@ -14,6 +14,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -55,6 +56,7 @@ type finding struct {
 }
 
 type scanResult struct {
+	File        string    `json:"file,omitempty"`
 	RiskLevel   string    `json:"risk_level"`
 	Verdict     string    `json:"verdict"`
 	ThreatScore int       `json:"threat_score"`
@@ -64,34 +66,55 @@ type scanResult struct {
 	Findings    []finding `json:"findings"`
 }
 
+type fileErrorJSON struct {
+	File       string `json:"file"`
+	Error      string `json:"error"`
+	Coverage   string `json:"coverage"`
+	Incomplete bool   `json:"incomplete"`
+}
+
 func main() {
-	dir := flag.String("dir", "", "Scan all Dockerfiles under this directory")
-	failOn := flag.String("fail-on", "HIGH", "Exit 1 if any finding >= severity (CRITICAL|HIGH|MEDIUM|LOW)")
-	apiURL := flag.String("api", env("SPIDERCOB_API_URL", defaultAPIURL), "API base URL")
-	token := flag.String("token", env("SPIDERCOB_TOKEN", ""), "Bearer token (or set SPIDERCOB_TOKEN)")
-	jsonOut := flag.Bool("json", false, "JSON output")
-	quiet := flag.Bool("quiet", false, "Only print if findings found")
-	flag.Usage = usage
-	flag.Parse()
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("spidercob-docker", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	dir := fs.String("dir", "", "Scan all Dockerfiles under this directory")
+	failOn := fs.String("fail-on", "HIGH", "Exit 1 if any finding >= severity (CRITICAL|HIGH|MEDIUM|LOW)")
+	apiURL := fs.String("api", env("SPIDERCOB_API_URL", defaultAPIURL), "API base URL")
+	token := fs.String("token", env("SPIDERCOB_TOKEN", ""), "Bearer token (or set SPIDERCOB_TOKEN)")
+	jsonOut := fs.Bool("json", false, "JSON output")
+	quiet := fs.Bool("quiet", false, "Only print if findings found")
+	fs.Usage = func() { usage(stderr) }
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 
 	if *token == "" {
-		fatalf(*jsonOut, "no token: set SPIDERCOB_TOKEN env var or use -token=<jwt>")
+		writeFatal(stderr, *jsonOut, "no token: set SPIDERCOB_TOKEN env var or use -token=<jwt>")
+		return 2
 	}
 
 	var files []string
 	if *dir != "" {
 		found, err := findDockerfiles(*dir)
 		if err != nil {
-			fatalf(*jsonOut, "scanning directory: %v", err)
+			writeFatal(stderr, *jsonOut, "scanning directory: %v", err)
+			return 2
 		}
 		files = found
 	} else {
-		files = flag.Args()
+		files = fs.Args()
 	}
 
 	if len(files) == 0 {
-		flag.Usage()
-		os.Exit(2)
+		fs.Usage()
+		return 2
 	}
 
 	threshold := sevScore(strings.ToUpper(*failOn))
@@ -106,28 +129,33 @@ func main() {
 		if *dir != "" {
 			rel, relErr := filepath.Rel(*dir, f)
 			if relErr != nil {
-				fmt.Fprintf(os.Stderr, "[spidercob-docker] %s: %v\n", f, relErr)
-				hasError = true
-				continue
+				err = relErr
+			} else {
+				result, err = scanFileInDir(*dir, rel, *apiURL, *token)
 			}
-			result, err = scanFileInDir(*dir, rel, *apiURL, *token)
 		} else {
 			result, err = scanFile(f, *apiURL, *token)
 		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[spidercob-docker] %s: %v\n", f, err)
+			fmt.Fprintf(stderr, "[spidercob-docker] %s: %v\n", f, err)
+			if *jsonOut {
+				if encErr := writeErrorJSON(stdout, f, err); encErr != nil {
+					fmt.Fprintf(stderr, "[spidercob-docker] encode json: %v\n", encErr)
+				}
+			}
 			hasError = true
 			continue
 		}
 
 		redacted := redactScanResult(result)
+		redacted.File = f
 		if *jsonOut {
-			if err := writeJSON(os.Stdout, redacted); err != nil {
-				fmt.Fprintf(os.Stderr, "[spidercob-docker] encode json: %v\n", err)
+			if err := writeJSON(stdout, redacted); err != nil {
+				fmt.Fprintf(stderr, "[spidercob-docker] encode json: %v\n", err)
 				hasError = true
 			}
 		} else if !*quiet || len(redacted.Findings) > 0 {
-			printHuman(os.Stdout, f, redacted)
+			printHuman(stdout, f, redacted)
 		}
 
 		for _, finding := range redacted.Findings {
@@ -138,12 +166,13 @@ func main() {
 		}
 	}
 
-	if shouldFail {
-		os.Exit(1)
-	}
 	if hasError {
-		os.Exit(2)
+		return 2
 	}
+	if shouldFail {
+		return 1
+	}
+	return 0
 }
 
 func scanFile(path, apiURL, token string) (*scanResult, error) {
@@ -251,6 +280,15 @@ func redactLineContent(f finding) string {
 
 func writeJSON(w io.Writer, r *scanResult) error {
 	return json.NewEncoder(w).Encode(redactScanResult(r))
+}
+
+func writeErrorJSON(w io.Writer, file string, scanErr error) error {
+	return json.NewEncoder(w).Encode(fileErrorJSON{
+		File:       file,
+		Error:      scanErr.Error(),
+		Coverage:   "incomplete",
+		Incomplete: true,
+	})
 }
 
 func printHuman(w io.Writer, path string, r *scanResult) {
@@ -361,18 +399,17 @@ func env(key, fallback string) string {
 	return fallback
 }
 
-func fatalf(jsonOut bool, format string, args ...interface{}) {
+func writeFatal(w io.Writer, jsonOut bool, format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	if jsonOut {
-		json.NewEncoder(os.Stderr).Encode(map[string]string{"error": msg})
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 	} else {
-		fmt.Fprintf(os.Stderr, "\n[spidercob-docker] ERROR: %s\n\n", msg)
+		fmt.Fprintf(w, "\n[spidercob-docker] ERROR: %s\n\n", msg)
 	}
-	os.Exit(2)
 }
 
-func usage() {
-	fmt.Fprintf(os.Stderr, `
+func usage(w io.Writer) {
+	fmt.Fprintf(w, `
 spidercob-docker — Dockerfile security scanner (EOL images, CVEs, secrets, misconfigs)
 
 Install:
@@ -394,9 +431,9 @@ Flags:
   -quiet            Only print if findings found
 
 Exit codes:
-  0  Clean (no findings at or above -fail-on)
-  1  Findings found at threshold
-  2  Error
+  0  Clean (all files scanned, no findings at or above -fail-on)
+  1  Findings found at threshold (all files scanned)
+  2  Error or incomplete scan
 
 GitHub Actions:
   - name: Dockerfile Security Scan
