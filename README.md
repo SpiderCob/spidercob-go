@@ -132,8 +132,14 @@ r, _ := client.ScanText("SSN: 123-45-6789", "data.txt", dlp.ScanFileOptions{})
   env:
     SPIDERCOB_TOKEN: ${{ secrets.SPIDERCOB_TOKEN }}
   run: |
+    set -euo pipefail
     go install github.com/spidercob/spidercob-go/cmd/spidercob-dlp@latest
-    spidercob-dlp -fail-on=HIGH ./...
+    mapfile -d '' -t files < <(find . -type f -not -path '*/.git/*' -not -path '*/vendor/*' -not -path '*/node_modules/*' \( -name '*.go' -o -name '*.json' -o -name '*.yaml' -o -name '*.yml' -o -name '*.env*' -o -name '*.csv' -o -name '*.txt' \) -print0)
+    if [ "${#files[@]}" -eq 0 ]; then
+      echo "No files matched DLP scan scope."
+      exit 0
+    fi
+    spidercob-dlp -fail-on=HIGH "${files[@]}"
 ```
 
 ### Makefile
@@ -162,8 +168,15 @@ chmod +x .git/hooks/pre-push
 ```bash
 cat >> .git/hooks/pre-commit << 'EOF'
 #!/bin/sh
-staged=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(go|json|csv|txt|yaml)$')
-[ -n "$staged" ] && echo "$staged" | xargs spidercob-dlp -fail-on=HIGH -quiet
+set -eu
+staged=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(go|json|csv|txt|yaml|yml)$' || true)
+if [ -z "$staged" ]; then
+  exit 0
+fi
+set -f
+IFS='
+'
+exec spidercob-dlp -fail-on=HIGH -quiet $staged
 EOF
 chmod +x .git/hooks/pre-commit
 ```

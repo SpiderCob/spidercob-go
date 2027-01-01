@@ -244,8 +244,15 @@ Examples:
 Git pre-commit hook:
   cat >> .git/hooks/pre-commit << 'EOF'
   #!/bin/sh
-  staged=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(go|py|json|csv|txt)$')
-  [ -n "$staged" ] && echo "$staged" | xargs spidercob-dlp -fail-on=HIGH -quiet
+  set -eu
+  staged=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(go|py|json|csv|txt|yaml|yml)$' || true)
+  if [ -z "$staged" ]; then
+    exit 0
+  fi
+  set -f
+  IFS='
+  '
+  exec spidercob-dlp -fail-on=HIGH -quiet $staged
   EOF
   chmod +x .git/hooks/pre-commit
 
