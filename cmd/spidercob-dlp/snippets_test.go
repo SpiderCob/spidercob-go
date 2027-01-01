@@ -352,4 +352,24 @@ func TestREADME_PreCommitHookSnippet(t *testing.T) {
 			t.Fatalf("hook direct exec got err=%v, want exit 2\n%s", err, hookOut)
 		}
 	})
+
+	t.Run("git diff failure exits nonzero instead of skipping scan", func(t *testing.T) {
+		uploads.Store(0)
+		dir := setupRepo(t)
+		nonRepo := t.TempDir()
+		hookCmd := exec.Command(filepath.Join(dir, ".git", "hooks", "pre-commit"))
+		hookCmd.Dir = nonRepo
+		hookCmd.Env = append(os.Environ(),
+			"PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"SPIDERCOB_TOKEN=fixture",
+			"SPIDERCOB_API_URL="+srv.URL,
+		)
+		hookOut, err := hookCmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected nonzero exit when git diff fails, got 0\n%s", string(hookOut))
+		}
+		if uploads.Load() != 0 {
+			t.Fatalf("got %d uploads, want 0", uploads.Load())
+		}
+	})
 }

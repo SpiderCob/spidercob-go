@@ -208,7 +208,7 @@ func writeFatal(w io.Writer, jsonOut bool, format string, args ...interface{}) {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintf(w, `
+	_, _ = io.WriteString(w, `
 spidercob-dlp — DLP scanner for files (PII, secrets, sensitive data)
 
 Install:
@@ -245,7 +245,8 @@ Git pre-commit hook:
   cat >> .git/hooks/pre-commit << 'EOF'
   #!/bin/sh
   set -eu
-  staged=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(go|py|json|csv|txt|yaml|yml)$' || true)
+  all_staged=$(git diff --cached --name-only --diff-filter=ACM)
+  staged=$(printf '%s\n' "$all_staged" | grep -E '\.(go|py|json|csv|txt|yaml|yml)$' || true)
   if [ -z "$staged" ]; then
     exit 0
   fi

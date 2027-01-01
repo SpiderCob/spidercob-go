@@ -171,7 +171,8 @@ chmod +x .git/hooks/pre-push
 cat >> .git/hooks/pre-commit << 'EOF'
 #!/bin/sh
 set -eu
-staged=$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(go|json|csv|txt|yaml|yml)$' || true)
+all_staged=$(git diff --cached --name-only --diff-filter=ACM)
+staged=$(printf '%s\n' "$all_staged" | grep -E '\.(go|json|csv|txt|yaml|yml)$' || true)
 if [ -z "$staged" ]; then
   exit 0
 fi
