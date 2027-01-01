@@ -216,6 +216,24 @@ func TestREADME_GitHubActionsDLPSnippet(t *testing.T) {
 			t.Fatalf("got exit %d, want 2\n%s", code, out)
 		}
 	})
+
+	t.Run("unreadable directory fails discovery", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses chmod 000 directory permissions")
+		}
+		uploads.Store(0)
+		dir := t.TempDir()
+		blocked := filepath.Join(dir, "unreadable")
+		if err := os.Mkdir(blocked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(blocked, 0o700) })
+
+		code, out := runCI(t, dir, srv.URL)
+		if code == 0 {
+			t.Fatalf("expected nonzero exit on unreadable dir, got 0\n%s", out)
+		}
+	})
 }
 
 func TestREADME_PreCommitHookSnippet(t *testing.T) {
