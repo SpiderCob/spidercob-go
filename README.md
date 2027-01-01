@@ -24,7 +24,9 @@ go get github.com/spidercob/spidercob-go
 
 ## spidercob-osv — Go CVE Scanner
 
-Scans `go.mod` / `go.sum` against OSV.dev. No account needed.
+Scans versioned dependencies declared in `go.mod` against OSV.dev, using
+versioned replacements when present. It does not load the full module graph or
+use historical versions from `go.sum`. No account needed.
 
 ```bash
 # Scan current module
@@ -33,13 +35,17 @@ spidercob-osv
 # Scan specific directory
 spidercob-osv -dir=./myservice
 
-# Only fail on CRITICAL
+# Fail on CRITICAL or unknown severity
 spidercob-osv -fail-on=CRITICAL
 
 # JSON output
 spidercob-osv -json
 spidercob-osv -json | jq '.Vulnerabilities[] | select(.Severity=="CRITICAL")'
 ```
+
+Vulnerabilities with unknown severity fail every threshold. The scan exits with
+code 2 if the inputs are invalid, a selected version cannot be determined (for
+example, a local replacement), or a matched advisory cannot be fetched.
 
 ### Programmatic
 

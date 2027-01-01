@@ -22,7 +22,7 @@ import (
 func main() {
 	dir := flag.String("dir", ".", "Project directory containing go.mod")
 	gomod := flag.String("gomod", "", "Explicit path to go.mod")
-	failOn := flag.String("fail-on", "HIGH", "Exit 1 if any vuln >= severity (CRITICAL|HIGH|MEDIUM|LOW)")
+	failOn := flag.String("fail-on", "HIGH", "Exit 1 for unknown severity or any vuln >= severity (CRITICAL|HIGH|MEDIUM|LOW)")
 	jsonOut := flag.Bool("json", false, "Output JSON")
 	flag.Usage = usage
 	flag.Parse()
@@ -37,16 +37,12 @@ func main() {
 		} else {
 			fmt.Fprintf(os.Stderr, "\n[spidercob-osv] ERROR: %v\n\n", err)
 		}
-		os.Exit(2)
-	}
-
-	if *jsonOut {
+	} else if *jsonOut {
 		json.NewEncoder(os.Stdout).Encode(result)
-		os.Exit(exitCode(result, *failOn))
+	} else {
+		printHuman(result)
 	}
-
-	printHuman(result)
-	os.Exit(exitCode(result, *failOn))
+	os.Exit(exitCode(result, err, *failOn))
 }
 
 func printHuman(r *osv.ScanResult) {
@@ -71,7 +67,7 @@ func printHuman(r *osv.ScanResult) {
 	for _, v := range r.Vulnerabilities {
 		fix := "no fix available"
 		if len(v.FixedVersions) > 0 {
-			fix = "-> " + v.FixedVersions[0]
+			fix = "-> " + strings.Join(v.FixedVersions, ", ")
 		}
 		pkg := v.Package
 		if len(pkg) > 40 {
@@ -88,10 +84,14 @@ func printHuman(r *osv.ScanResult) {
 	}
 }
 
-func exitCode(r *osv.ScanResult, failOn string) int {
+func exitCode(r *osv.ScanResult, err error, failOn string) int {
+	if err != nil {
+		return 2
+	}
 	threshold := sevScore(strings.ToUpper(failOn))
 	for _, v := range r.Vulnerabilities {
-		if sevScore(v.Severity) >= threshold {
+		score := sevScore(v.Severity)
+		if score == 0 || score >= threshold {
 			return 1
 		}
 	}
@@ -126,13 +126,13 @@ Usage:
 Flags:
   -dir=<path>       Project directory (default: current directory)
   -gomod=<path>     Explicit go.mod path
-  -fail-on=<SEV>    Exit 1 if any vuln >= severity: CRITICAL|HIGH|MEDIUM|LOW (default: HIGH)
+  -fail-on=<SEV>    Exit 1 for unknown severity or any vuln >= severity: CRITICAL|HIGH|MEDIUM|LOW (default: HIGH)
   -json             JSON output
 
 Exit codes:
-  0  No vulnerabilities at or above -fail-on threshold
-  1  Vulnerabilities found at threshold
-  2  Error
+  0  No vulnerabilities with unknown severity or at or above -fail-on threshold
+  1  Vulnerabilities found at threshold or with unknown severity
+  2  Scan error (including unavailable advisory details)
 
 Examples:
   spidercob-osv

@@ -2,10 +2,12 @@ package osv
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/spidercob/spidercob-go/internal/safefile"
@@ -17,8 +19,14 @@ type Package struct {
 	Version string
 }
 
-// ParseGoMod parses a go.mod file and returns all required dependencies.
-// It reads the require blocks (both single-line and block form).
+var (
+	modulePath    = regexp.MustCompile(`^[a-zA-Z0-9._~-]+(?:/[a-zA-Z0-9._~-]+)*$`)
+	moduleVersion = regexp.MustCompile(`^v(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)?)?$`)
+	goVersion     = regexp.MustCompile(`^[1-9][0-9]*\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?([a-z]+[0-9]+)?$`)
+)
+
+// ParseGoMod returns the versioned dependencies declared by go.mod, taking
+// its replacement directives into account. It does not load the module graph.
 func ParseGoMod(path string) ([]Package, error) {
 	f, err := safefile.OpenRegular(path)
 	if err != nil {
@@ -26,101 +34,287 @@ func ParseGoMod(path string) ([]Package, error) {
 	}
 	defer f.Close()
 
-	var packages []Package
-	inRequire := false
-	reInline := regexp.MustCompile(`^require\s+(\S+)\s+(\S+)`)
-	reBlock := regexp.MustCompile(`^\s+(\S+)\s+(\S+)`)
-
+	m := manifest{
+		singletons: make(map[string]bool), excluded: make(map[Package]bool),
+		replacements: make(map[Package]Package),
+	}
+	var block string
 	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := scanner.Text()
-		trimmed := strings.TrimSpace(line)
-
-		// Skip comments and blank lines
-		if trimmed == "" || strings.HasPrefix(trimmed, "//") {
+	for line := 1; scanner.Scan(); line++ {
+		tokens, err := manifestTokens(scanner.Text())
+		if err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, line, err)
+		}
+		if len(tokens) == 0 {
 			continue
 		}
-
-		// Single-line: require github.com/foo/bar v1.2.3
-		if m := reInline.FindStringSubmatch(trimmed); m != nil && !strings.HasSuffix(trimmed, "(") {
-			ver := strings.TrimSuffix(m[2], " // indirect")
-			packages = append(packages, Package{Name: m[1], Version: ver})
-			continue
-		}
-
-		// Block open: require (
-		if strings.HasPrefix(trimmed, "require") && strings.HasSuffix(trimmed, "(") {
-			inRequire = true
-			continue
-		}
-
-		// Block close
-		if inRequire && trimmed == ")" {
-			inRequire = false
-			continue
-		}
-
-		// Inside require block
-		if inRequire {
-			if m := reBlock.FindStringSubmatch(line); m != nil {
-				ver := strings.Split(m[2], " ")[0] // strip trailing comment
-				packages = append(packages, Package{Name: m[1], Version: ver})
+		directive, args := block, tokens
+		if block == "" {
+			directive, args = tokens[0], tokens[1:]
+			if len(args) == 1 && args[0] == "(" {
+				switch directive {
+				case "module", "require", "exclude", "replace", "retract", "godebug", "tool", "ignore":
+					block = directive
+					continue
+				}
+				return nil, fmt.Errorf("%s:%d: invalid %q block", path, line, directive)
 			}
+		} else if len(tokens) == 1 && tokens[0] == ")" {
+			block = ""
+			continue
+		}
+		if err := m.add(directive, args); err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", path, line, err)
 		}
 	}
-
-	return packages, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if block != "" {
+		return nil, fmt.Errorf("%s: unclosed %s block", path, block)
+	}
+	if !m.singletons["module"] {
+		return nil, fmt.Errorf("%s: missing module directive (expected a Go module manifest)", path)
+	}
+	return m.packages()
 }
 
-// ResolveGoSum overlays exact versions from go.sum where available.
-// go.sum entries look like: github.com/foo/bar v1.2.3 h1:...
-func ResolveGoSum(goModPackages []Package, goSumPath string) []Package {
-	f, err := safefile.OpenRegular(goSumPath)
-	if err != nil {
-		return goModPackages // no go.sum or symlink/unreadable, use go.mod versions
-	}
-	defer f.Close()
-
-	// Build a set of versions from go.sum for cross-reference
-	sumVersions := make(map[string]string)
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		parts := strings.Fields(scanner.Text())
-		if len(parts) < 2 {
-			continue
+func manifestTokens(line string) ([]string, error) {
+	var tokens []string
+	for line = strings.TrimLeft(line, " \t\r"); line != ""; line = strings.TrimLeft(line, " \t\r") {
+		if strings.HasPrefix(line, "//") {
+			break
 		}
-		mod := parts[0]
-		ver := strings.TrimSuffix(parts[1], "/go.mod")
-		if _, exists := sumVersions[mod]; !exists {
-			sumVersions[mod] = ver
+		size := 0
+		switch {
+		case line[0] == '"':
+			token, err := strconv.QuotedPrefix(line)
+			if err != nil {
+				return nil, err
+			}
+			size = len(token)
+		case strings.ContainsRune("()[]{},", rune(line[0])):
+			size = 1
+		default:
+			size = len(line)
+			for i, c := range line {
+				if strings.ContainsRune(" \t\r\"()[]{},", c) || strings.HasPrefix(line[i:], "//") {
+					size = i
+					break
+				}
+				if c < ' ' || c == 0x7f || c == '\'' || c == '`' || strings.HasPrefix(line[i:], "/*") {
+					return nil, fmt.Errorf("invalid go.mod token near %q", line[i:])
+				}
+			}
+		}
+		tokens = append(tokens, line[:size])
+		line = line[size:]
+	}
+	return tokens, nil
+}
+
+func manifestValue(token string) string {
+	if strings.HasPrefix(token, "\"") {
+		value, _ := strconv.Unquote(token)
+		return value
+	}
+	return token
+}
+
+func validModulePath(path string) bool {
+	if !modulePath.MatchString(path) || strings.HasPrefix(path, "-") {
+		return false
+	}
+	for _, part := range strings.Split(path, "/") {
+		if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".") {
+			return false
 		}
 	}
+	return true
+}
 
-	// Update packages with sum-confirmed versions
-	for i, pkg := range goModPackages {
-		if v, ok := sumVersions[pkg.Name]; ok {
-			goModPackages[i].Version = v
+type manifest struct {
+	singletons   map[string]bool
+	required     []Package
+	excluded     map[Package]bool
+	replacements map[Package]Package
+}
+
+func (m *manifest) add(directive string, args []string) error {
+	switch directive {
+	case "module", "go", "toolchain":
+		valid := len(args) == 1
+		if valid {
+			arg := args[0]
+			switch directive {
+			case "module":
+				valid = validModulePath(manifestValue(arg))
+			case "go":
+				valid = goVersion.MatchString(arg)
+			case "toolchain":
+				valid = arg == "default" || arg == "go1" || strings.HasPrefix(arg, "go1.")
+			}
+		}
+		if valid && !m.singletons[directive] {
+			m.singletons[directive] = true
+			return nil
+		}
+	case "require", "exclude":
+		pkg, err := versionedPackage(args)
+		if err != nil {
+			return fmt.Errorf("incomplete coverage: %s: %w", directive, err)
+		}
+		if directive == "require" {
+			m.required = append(m.required, pkg)
+		} else {
+			m.excluded[pkg] = true
+		}
+		return nil
+	case "replace":
+		return m.replace(args)
+	case "retract":
+		if len(args) == 1 && moduleVersion.MatchString(manifestValue(args[0])) ||
+			len(args) == 5 && args[0] == "[" && moduleVersion.MatchString(manifestValue(args[1])) &&
+				args[2] == "," && moduleVersion.MatchString(manifestValue(args[3])) && args[4] == "]" {
+			return nil
+		}
+	case "godebug":
+		if len(args) == 1 && strings.Contains(args[0], "=") && !strings.ContainsAny(args[0], "\"'`,") {
+			return nil
+		}
+	case "tool", "ignore":
+		if len(args) == 1 && manifestValue(args[0]) != "" &&
+			(strings.HasPrefix(args[0], "\"") || !strings.ContainsAny(args[0], "()[]{},")) {
+			return nil
 		}
 	}
+	return fmt.Errorf("invalid %q directive", directive)
+}
 
+func versionedPackage(args []string) (Package, error) {
+	if len(args) != 2 || !validModulePath(manifestValue(args[0])) {
+		return Package{}, fmt.Errorf("expected a module path and version, got %q", args)
+	}
+	matches := moduleVersion.FindStringSubmatch(manifestValue(args[1]))
+	if matches == nil || !validPrerelease(matches[4]) {
+		return Package{}, fmt.Errorf("cannot resolve version %q for %s", args[1], args[0])
+	}
+	version := "v" + matches[1]
+	for _, part := range matches[2:4] {
+		if part == "" {
+			part = "0"
+		}
+		version += "." + part
+	}
+	version += matches[4]
+	if matches[5] == "+incompatible" {
+		version += matches[5]
+	}
+	return Package{Name: manifestValue(args[0]), Version: version}, nil
+}
+
+func validPrerelease(s string) bool {
+	for _, part := range strings.Split(strings.TrimPrefix(s, "-"), ".") {
+		if len(part) > 1 && part[0] == '0' && strings.Trim(part, "0123456789") == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *manifest) replace(args []string) error {
+	arrow := 1
+	if len(args) >= 3 && args[2] == "=>" {
+		arrow = 2
+	}
+	if len(args) < arrow+2 || len(args) > arrow+3 || args[arrow] != "=>" || !validModulePath(manifestValue(args[0])) {
+		return fmt.Errorf("incomplete coverage: invalid replace directive %q", args)
+	}
+	old := Package{Name: manifestValue(args[0])}
+	if arrow == 2 {
+		var err error
+		old, err = versionedPackage(args[:arrow])
+		if err != nil {
+			return fmt.Errorf("incomplete coverage: replace: %w", err)
+		}
+	}
+	target := args[arrow+1:]
+	replacement := Package{Name: manifestValue(target[0])}
+	if len(target) == 2 {
+		var err error
+		replacement, err = versionedPackage(target)
+		if err != nil {
+			return fmt.Errorf("incomplete coverage: replace: %w", err)
+		}
+	} else if name := replacement.Name; !filepath.IsAbs(name) && name != "." && name != ".." &&
+		!strings.HasPrefix(name, "./") && !strings.HasPrefix(name, "../") {
+		return fmt.Errorf("incomplete coverage: missing replacement version or local path for %s", old.Name)
+	}
+	if previous, ok := m.replacements[old]; ok && previous != replacement {
+		return fmt.Errorf("incomplete coverage: conflicting replacements for %s", old.Name)
+	}
+	m.replacements[old] = replacement
+	return nil
+}
+
+func (m *manifest) packages() ([]Package, error) {
+	var packages []Package
+	selected := make(map[string]string)
+	seen := make(map[Package]bool)
+	for _, pkg := range m.required {
+		if previous, ok := selected[pkg.Name]; ok && previous != pkg.Version {
+			return nil, fmt.Errorf("incomplete coverage: conflicting required versions for %s", pkg.Name)
+		}
+		selected[pkg.Name] = pkg.Version
+		if m.excluded[pkg] {
+			return nil, fmt.Errorf("incomplete coverage: selected version %s@%s is excluded", pkg.Name, pkg.Version)
+		}
+		replacement, ok := m.replacements[pkg]
+		if !ok {
+			replacement, ok = m.replacements[Package{Name: pkg.Name}]
+		}
+		if ok {
+			if replacement.Version == "" {
+				return nil, fmt.Errorf("incomplete coverage: %s has an unversioned local replacement %q", pkg.Name, replacement.Name)
+			}
+			pkg = replacement
+		}
+		if !seen[pkg] {
+			packages = append(packages, pkg)
+			seen[pkg] = true
+		}
+	}
+	return packages, nil
+}
+
+// ResolveGoSum returns goModPackages unchanged.
+//
+// Deprecated: go.sum records checksums, not selected versions.
+func ResolveGoSum(goModPackages []Package, _ string) []Package {
 	return goModPackages
 }
 
 // AutoDetect finds go.mod (and go.sum) starting from dir, walking up to root.
 func AutoDetect(dir string) (goModPath, goSumPath string, err error) {
-	d := dir
+	if err := validateDir(dir); err != nil {
+		return "", "", err
+	}
+	d, err := filepath.Abs(dir)
+	if err != nil {
+		return "", "", err
+	}
 	for {
 		candidate := filepath.Join(d, "go.mod")
 		if info, e := os.Lstat(candidate); e == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
 				return "", "", fmt.Errorf("%w: %s", safefile.ErrSymlink, candidate)
 			}
-			if info.Mode().IsRegular() {
-				goModPath = candidate
-				goSumPath = filepath.Join(d, "go.sum")
-				return
+			if !info.Mode().IsRegular() {
+				return "", "", fmt.Errorf("%w: %s", safefile.ErrNotRegular, candidate)
 			}
+			return candidate, filepath.Join(d, "go.sum"), nil
+		} else if !errors.Is(e, os.ErrNotExist) {
+			return "", "", e
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
@@ -129,4 +323,15 @@ func AutoDetect(dir string) (goModPath, goSumPath string, err error) {
 		d = parent
 	}
 	return "", "", fmt.Errorf("go.mod not found in %s or any parent directory", dir)
+}
+
+func validateDir(dir string) error {
+	info, err := safefile.CheckNotSymlink(dir)
+	if err != nil {
+		return fmt.Errorf("scan directory %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("scan directory %q: not a directory", dir)
+	}
+	return nil
 }
