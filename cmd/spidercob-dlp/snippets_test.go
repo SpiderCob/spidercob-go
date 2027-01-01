@@ -234,6 +234,30 @@ func TestREADME_GitHubActionsDLPSnippet(t *testing.T) {
 			t.Fatalf("expected nonzero exit on unreadable dir, got 0\n%s", out)
 		}
 	})
+
+	t.Run("unreadable excluded directory is pruned without failing", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses chmod 000 directory permissions")
+		}
+		uploads.Store(0)
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		vendorDir := filepath.Join(dir, "vendor")
+		if err := os.Mkdir(vendorDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(vendorDir, 0o700) })
+
+		code, out := runCI(t, dir, srv.URL)
+		if code != 0 {
+			t.Fatalf("got exit %d, want 0 when excluded dir is unreadable\n%s", code, out)
+		}
+		if uploads.Load() != 1 {
+			t.Fatalf("got %d uploads, want 1", uploads.Load())
+		}
+	})
 }
 
 func TestREADME_PreCommitHookSnippet(t *testing.T) {

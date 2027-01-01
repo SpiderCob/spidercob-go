@@ -135,7 +135,7 @@ r, _ := client.ScanText("SSN: 123-45-6789", "data.txt", dlp.ScanFileOptions{})
   run: |
     set -euo pipefail
     go install github.com/spidercob/spidercob-go/cmd/spidercob-dlp@latest
-    mapfile -d '' -t files < <(find . -type f -not -path '*/.git/*' -not -path '*/vendor/*' -not -path '*/node_modules/*' \( -name '*.go' -o -name '*.json' -o -name '*.yaml' -o -name '*.yml' -o -name '*.env*' -o -name '*.csv' -o -name '*.txt' \) -print0)
+    mapfile -d '' -t files < <(find . \( -name .git -o -name vendor -o -name node_modules \) -type d -prune -o -type f \( -name '*.go' -o -name '*.json' -o -name '*.yaml' -o -name '*.yml' -o -name '*.env*' -o -name '*.csv' -o -name '*.txt' \) -print0)
     wait "$!"
     if [ "${#files[@]}" -eq 0 ]; then
       echo "No files matched DLP scan scope."
